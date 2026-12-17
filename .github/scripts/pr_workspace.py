@@ -1,11 +1,18 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["dlthub-client>=0.27.7,<1"]
+# ///
 """Create and archive the ephemeral dltHub workspace of a pull request (`--staging per-pr`).
 
-    python .github/scripts/pr_workspace.py ensure  --name <repo>-pr-<number> [--description ...]
-    python .github/scripts/pr_workspace.py archive --name <repo>-pr-<number>
+    uv run .github/scripts/pr_workspace.py ensure  --name <repo>-pr-<number> [--description ...]
+    uv run .github/scripts/pr_workspace.py archive --name <repo>-pr-<number>
 
 The workspace is named after the pull request, so every push to the PR reuses it and concurrent
 PRs never collide. Its id is not static: `ensure` prints it and writes it to `$GITHUB_OUTPUT`,
 and the deploy step passes it to `dlthub deploy` as `RUNTIME__WORKSPACE_ID`.
+
+It declares its own dependencies (PEP 723), so `uv run` needs no project environment.
 
 Env:
 - DLTHUB_USER_API_KEY: a user-level key (`dlt_u_...`); workspace keys cannot create workspaces.
