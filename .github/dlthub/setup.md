@@ -1,10 +1,10 @@
 # Setup: connect this repository to dltHub (CI/CD)
 
 Instructions for an agent (or a human). Goal: run `.github/dlthub/dlthub_setup.py` once. It
-creates a new GitHub repository from the template, copies it locally, scaffolds the project (`uvx dlthub-init@latest`),
+creates a new GitHub repository from the template, copies it locally, scaffolds the project (`dlthub init`),
 creates a dltHub workspace named after the repo, creates a workspace-scoped API key for CI,
 configures GitHub, and pushes, which starts the first production deploy. Afterwards, merging to
-`main` deploys. Follow the steps in order; do not improvise.
+`main` deploys. Optionally (`--staging`), a second workspace receives the deploys of pull requests that carry the `staging-deploy` label. Follow the steps in order; do not improvise.
 
 This minimal setup works on a free GitHub plan (private or public): it uses repository-level secrets and variables, with no environments, rulesets or branch protection.
 
@@ -44,22 +44,26 @@ Agents: never read, print or invent these values. `.env` is git-ignored by the s
 ## 3. Run (from the directory containing `.env`)
 
 ```bash
-uv run --env-file .env https://raw.githubusercontent.com/dlt-hub/dlthub-github-minimal/main/.github/dlthub/dlthub_setup.py [repo-name]    # add --public for a public repo
+uv run --env-file .env https://raw.githubusercontent.com/dlt-hub/dlthub-github-minimal/main/.github/dlthub/dlthub_setup.py [repo-name]    # add --public for a public repo, --staging for staging deploys from pull requests
 ```
+
+Ask the user whether they also want **staging deploys from pull requests** and add `--staging` if so. It creates a second workspace (`<repo>-staging`) and a `staging` dlt environment with its own profiles (`staging-write`, `staging-read`) and settings files in `.dlt/`. Without it, only merges to `main` deploy.
 
 Where the template is copied depends on the current directory (a lone `.env` does not count):
 
 - **Empty directory**: copied to `.`; the GitHub repo is named after the directory.
 - **Non-empty directory**: ask the user for a repository name and pass it as `[repo-name]`; copied to `./<repo-name>`.
 
-Setup creates the repository (private by default), then runs `uvx dlthub-init@latest`, creates the workspace (named after the repo), creates a
+Setup creates the repository (private by default), then runs `dlthub init` (no coding agent files), creates the workspace (named after the repo), creates a
 workspace-scoped CI key and stores it as the `DLTHUB_API_KEY` repository secret, sets the
-`DLTHUB_WORKSPACE_ID` / `DLTHUB_ORGANIZATION_ID` variables, then removes the template-only `.github/dlthub/` directory (this script, its tests and these instructions), commits and pushes to the
+`DLTHUB_WORKSPACE_ID` / `DLTHUB_ORGANIZATION_ID` variables (with `--staging`, also the `DLTHUB_STAGING_API_KEY` secret and the `DLTHUB_STAGING_WORKSPACE_ID` variable), then removes the template-only `.github/dlthub/` directory (this script, its tests and these instructions), commits and pushes to the
 default branch. Success ends with `Done.`
 
 ## 4. Verify
 
 Check that `https://github.com/<owner>/<repo>/actions` shows a green run.
+
+With `--staging`: open a pull request and add the `staging-deploy` label. The `CI/CD` workflow deploys it with `dlthub deploy --environment staging` (new commits to the PR redeploy). Pull requests from forks never deploy, since they get no secrets. Without the label, or without `--staging`, the job is skipped.
 
 ## 5. Troubleshoot
 
@@ -67,8 +71,8 @@ Check that `https://github.com/<owner>/<repo>/actions` shows a green run.
 |---|---|
 | `set DLTHUB_API_KEY` | run the command from step 3 (it loads `.env`) |
 | `gh/git/uv not found` | step 1 |
-| `unrecognized arguments` / `Multiple AI coding agents detected` from `dlthub-init` | set `DLTHUB_AGENT=claude` (or `codex`, `cursor`, ...) in `.env`; if flags changed, the `Scaffold check` workflow should have flagged it |
-| `missing after scaffolding: __deployment__.py` | the template must ship `__deployment__.py` (it may be empty: that deploys the default `dashboard` app); `dlthub-init` does not generate it |
+| `dlthub init` fails with unrecognized arguments | the CLI changed: update `scaffold_cmd()` in `dlthub_setup.py`; the tests in `.github/dlthub` catch this |
+| `missing after scaffolding: __deployment__.py` | the template must ship `__deployment__.py` (it may be empty: that deploys the default `dashboard` app); `dlthub init` does not generate it |
 | `gh auth status` fails | run `gh auth login` |
 | `the key belongs to N organizations` | setup supports exactly one organization: use a key from an account with a single organization |
 | `Organization region must be set` (HTTP 409) | the organization has no region yet: create a first workspace in the dashboard (pick a region), then start over |
@@ -80,5 +84,5 @@ Check that `https://github.com/<owner>/<repo>/actions` shows a green run.
 
 1. Delete the `.env` file from disk: `rm .env`.
 2. Revoke `github-setup-key` in the dltHub dashboard. CI does not use it.
-3. The CI key expires after 365 days: renew it then (create a workspace key in the dashboard and
-   run `gh secret set DLTHUB_API_KEY`).
+3. The CI keys expire after 365 days: renew them then (create a workspace key in the dashboard and
+   run `gh secret set DLTHUB_API_KEY`, and `gh secret set DLTHUB_STAGING_API_KEY` for staging).

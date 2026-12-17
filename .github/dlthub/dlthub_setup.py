@@ -4,12 +4,15 @@
 # ///
 """One-time setup: connect a repository created from this template to dltHub CI/CD.
 
-    uv run --env-file .env https://raw.githubusercontent.com/dlt-hub/dlthub-github-minimal/main/.github/dlthub/dlthub_setup.py [repo-name] [--public]
+    uv run --env-file .env https://raw.githubusercontent.com/dlt-hub/dlthub-github-minimal/main/.github/dlthub/dlthub_setup.py [repo-name] [--public] [--staging]
 
 Creates a GitHub repository from the template (private by default), then sets everything up in it:
 - empty directory (a lone .env is ignored): the template is copied to "." and the repo is named
   after the directory;
 - non-empty directory: the template is copied to ./<repo-name> (asked for if not given).
+
+With --staging, a second dltHub workspace and a `staging` environment are set up, and pull requests
+carrying the `staging-deploy` label deploy to it. Without it, only merges to `main` deploy.
 
 Env: DLTHUB_API_KEY (required): a user-level key, belonging to a single organization.
 """
@@ -29,7 +32,18 @@ import httpx
 TEMPLATE = "dlt-hub/dlthub-github-minimal"
 # Setup files (script, tests, instructions) that belong to the template, not to the generated project.
 SETUP_DIR = Path(".github/dlthub")
-# Files the template must ship itself: `dlthub-init` does not generate them, and `dlthub deploy` needs them.
+# dlt environment -> prefix of its GitHub secret (`<prefix>_API_KEY`) and variable (`<prefix>_WORKSPACE_ID`).
+# `.github/workflows/deploy.yaml` reads these names.
+GITHUB_PREFIX = {"prod": "DLTHUB", "staging": "DLTHUB_STAGING"}
+# Pull requests carrying this label deploy to staging; `deploy.yaml` checks for it.
+STAGING_LABEL = "staging-deploy"
+STAGING_SETTINGS = """# settings of profile staging-write, they override config.toml
+
+# a strict environment deploys no dashboard unless asked to
+[workspace.environment.staging]
+deploy_dashboard = true
+"""
+# Files the template must ship itself: `dlthub init` does not generate them, and `dlthub deploy` needs them.
 REQUIRED_FILES = ("__deployment__.py",)
 
 log = logging.getLogger("setup")
@@ -48,9 +62,9 @@ def configure_logging() -> None:
     log.propagate = False
 
 
-def run(*cmd: str, input: str | None = None) -> str:
+def run(*cmd: str, input: str | None = None, cwd: Path | None = None) -> str:
     """Run a command and return its stripped stdout; raise `SetupError` if it exits non-zero."""
-    r = subprocess.run(cmd, input=input, text=True, capture_output=True, check=False)
+    r = subprocess.run(cmd, input=input, text=True, capture_output=True, check=False, cwd=cwd)
     if r.returncode:
         raise SetupError(f"{' '.join(cmd[:3])}: {r.stderr.strip() or r.stdout.strip()}")
     return r.stdout.strip()
@@ -72,6 +86,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Connect a new repository created from this template to dltHub CI/CD.")
     parser.add_argument("repo_name", nargs="?", help="repository name; asked for when the directory is not empty")
     parser.add_argument("--public", action="store_true", help="create a public repository (default: private)")
+    parser.add_argument("--template-dir", type=Path, help="copy the template from this local checkout instead of GitHub (to test changes)")
+    parser.add_argument("--staging", action="store_true", help="also deploy labelled pull requests to a staging workspace")
     return parser.parse_args(argv)
 
 
@@ -104,14 +120,30 @@ def wait_for_template(retries: int = 10, delay: float = 2.0) -> None:
     raise SetupError("the new repository has no branch yet; try again in a moment")
 
 
-def create_repository(name: str, target: Path, public: bool) -> tuple[str, str]:
-    """Create the GitHub repository from the template, check out its default branch in `target`.
+def copy_local_template(source: Path, target: Path) -> None:
+    """Copy the files of a local checkout (tracked and untracked, not ignored) into `target`.
 
-    Return the `owner/repo` slug and the default branch name. Also exports GH_REPO so later
-    `gh` calls target the new repository.
+    Uncommitted changes are included, which makes it possible to test the template before a commit.
     """
-    log.info("\n==> creating %s from template %s", name, TEMPLATE)
-    url = run("gh", "repo", "create", name, "--template", TEMPLATE, "--public" if public else "--private").split()[-1]
+    listing = run("git", "-C", str(source), "ls-files", "--cached", "--others", "--exclude-standard")
+    for rel in listing.splitlines():
+        file = source / rel
+        if file.is_file():  # skip files deleted from the working tree
+            (target / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(file, target / rel)
+
+
+def create_repository(name: str, target: Path, public: bool, template_dir: Path | None = None) -> tuple[str, str]:
+    """Create the GitHub repository and check out its default branch in `target`.
+
+    The repository comes from the template on GitHub, or is created empty and filled from
+    `template_dir` when given. Return the `owner/repo` slug and the default branch name.
+    Also exports GH_REPO so later `gh` calls target the new repository.
+    """
+    log.info("\n==> creating %s from %s", name, template_dir or TEMPLATE)
+    visibility = "--public" if public else "--private"
+    from_template = [] if template_dir else ["--template", TEMPLATE]
+    url = run("gh", "repo", "create", name, visibility, *from_template).split()[-1]
     slug = url.removeprefix("https://github.com/")
     os.environ["GH_REPO"] = slug
 
@@ -119,54 +151,81 @@ def create_repository(name: str, target: Path, public: bool) -> tuple[str, str]:
     os.chdir(target)
     run("git", "init", "--quiet")
     run("git", "remote", "add", "origin", f"{url}.git")
-    wait_for_template()
-    run("git", "fetch", "--quiet", "origin")
-    branch = run("git", "ls-remote", "--symref", "origin", "HEAD").split()[1].removeprefix("refs/heads/")
-    run("git", "checkout", "--quiet", "-B", branch, f"origin/{branch}")
+    if template_dir:  # the new repository is empty: there is no branch to fetch
+        branch = "main"
+        copy_local_template(template_dir.resolve(), target)
+        run("git", "checkout", "--quiet", "-B", branch)
+    else:
+        wait_for_template()
+        run("git", "fetch", "--quiet", "origin")
+        branch = run("git", "ls-remote", "--symref", "origin", "HEAD").split()[1].removeprefix("refs/heads/")
+        run("git", "checkout", "--quiet", "-B", branch, f"origin/{branch}")
     log.info("Repository: %s", slug)
     return slug, branch
 
 
-def scaffold_cmd() -> list[str]:
-    """Build the `dlthub-init` command line.
+def scaffold_cmd(spec: str = "dlt[hub]") -> list[str]:
+    """Build the `dlthub init` command line; `spec` is the package that provides `dlthub`.
 
-    --skip keeps the template's files and only creates missing ones, --yes never prompts,
-    --no-sync leaves `uv sync` to CI. init fails when it detects several coding agents, so
-    DLTHUB_AGENT can pick one.
+    Not `dlthub-init`: that wrapper always configures a coding agent, and fails when it detects
+    several of them. The project needs no agent files. `dlthub init` configures none by default.
+    --yes merges into the template's `.gitignore` without prompting (so secrets stay ignored);
+    syncing the dependencies is left to CI.
     """
-    cmd = ["uvx", "dlthub-init@latest", "--skip", "--yes", "--no-sync", "--no-telemetry"]
-    agent = os.environ.get("DLTHUB_AGENT")
-    return [*cmd, *(["--agent", agent] if agent else []), "."]
+    return ["uvx", "--from", spec, "dlthub", "--yes", "--disable-telemetry", "init"]
 
 
-def scaffold(root: Path = Path(".")) -> None:
-    """Run `dlthub-init` in `root` and check that the files `dlthub deploy` needs exist."""
-    log.info("\n==> scaffolding the project (uvx dlthub-init)")
-    subprocess.run(scaffold_cmd(), check=True, cwd=root)
+def scaffold(root: Path = Path("."), spec: str = "dlt[hub]") -> None:
+    """Run `dlthub init` in `root` and check that the files `dlthub deploy` needs exist."""
+    log.info("\n==> scaffolding the project (dlthub init)")
+    subprocess.run(scaffold_cmd(spec), check=True, cwd=root)
     missing = [f for f in (*REQUIRED_FILES, "pyproject.toml") if not (root / f).is_file()]
     if missing:
         raise SetupError(f"missing after scaffolding: {', '.join(missing)}")
 
 
-def unique_name(base: str, taken: set[str]) -> str:
-    """Return `base`, or `base-2`, `base-3`, ... the first one not in `taken`."""
-    candidates = itertools.chain([base], (f"{base}-{i}" for i in itertools.count(2)))
-    return next(n for n in candidates if n not in taken)
+def add_staging_environment(root: Path = Path(".")) -> None:
+    """Declare the strict `staging` environment (write and read profiles) in the scaffolded project.
+
+    `dlthub init` refuses to run in a project that already has `.dlt/.workspace`, so this cannot be
+    part of the template. The commands ask for confirmation, hence the input.
+    """
+    log.info("\n==> declaring the staging environment")
+    dlthub = ("uv", "run", "dlthub", "profile")
+    run(*dlthub, "add-environment", "staging", input="y\n", cwd=root)
+    run(*dlthub, "add", "staging-read", "--access", "read", "--environment", "staging", input="y\n", cwd=root)
+    (root / ".dlt" / "staging-write.config.toml").write_text(STAGING_SETTINGS)
 
 
-def create_workspace(key: str, repo_name: str):
-    """Create a dltHub workspace named after the repo (made unique); return `(workspace, org_id, name)`."""
-    log.info("\n==> dltHub workspace")
+def unique_names(base: str, taken: set[str], suffixes: list[str]) -> list[str]:
+    """Return `base<suffix>` for each suffix, or `base-2<suffix>`, `base-3<suffix>`... for the first
+    counter that makes every name free (so a pair of workspaces stays recognisable).
+    """
+    counters = itertools.chain([""], (f"-{i}" for i in itertools.count(2)))
+    candidates = ([f"{base}{c}{suffix}" for suffix in suffixes] for c in counters)
+    return next(names for names in candidates if not taken & set(names))
+
+
+def create_workspaces(key: str, repo_name: str, environments: list[str]) -> tuple[str, dict[str, object]]:
+    """Create one dltHub workspace per environment; return the organization id and `{environment: workspace}`.
+
+    Workspaces are named after the repo (`-staging` is appended for staging) and made unique.
+    """
+    log.info("\n==> dltHub workspace(s)")
+    suffixes = ["" if env == "prod" else f"-{env}" for env in environments]
     with dlthub_sdk.connect(token=key) as rt:
         orgs = list(rt.organizations.list())
         if len(orgs) != 1:
             raise SetupError(f"the key belongs to {len(orgs)} organizations; expected exactly 1")
         org_id = orgs[0].id
         taken = {w.name for w in rt.workspaces.list(organization_id=org_id)}
-        name = unique_name(repo_name, taken)  # rename it later in the dashboard
-        ws = rt.workspaces.create(name=name, description="Deployed by GitHub Actions", organization_id=org_id)
-    log.info("created workspace %s", name)
-    return ws, org_id, name
+        names = unique_names(repo_name, taken, suffixes)  # rename them later in the dashboard
+        workspaces = {
+            env: rt.workspaces.create(name=name, description="Deployed by GitHub Actions", organization_id=org_id)
+            for env, name in zip(environments, names, strict=True)
+        }
+    log.info("created workspace(s): %s", ", ".join(names))
+    return org_id, workspaces
 
 
 def create_ci_key(key: str, workspace_id: str, name: str) -> str:
@@ -187,12 +246,16 @@ def create_ci_key(key: str, workspace_id: str, name: str) -> str:
     return resp.json()["key"]
 
 
-def configure_github(ci_key: str, workspace_id: str, org_id: str) -> None:
-    """Store the CI key as a repository secret and the workspace/organization ids as variables."""
+def configure_github(key: str, org_id: str, workspaces: dict[str, object]) -> None:
+    """Store a CI key per environment as a repository secret, and the workspace and organization ids as variables."""
     log.info("\n==> GitHub configuration")
-    run("gh", "secret", "set", "DLTHUB_API_KEY", input=ci_key)
-    run("gh", "variable", "set", "DLTHUB_WORKSPACE_ID", "--body", workspace_id)
     run("gh", "variable", "set", "DLTHUB_ORGANIZATION_ID", "--body", org_id)
+    for env, ws in workspaces.items():
+        prefix = GITHUB_PREFIX[env]
+        run("gh", "secret", "set", f"{prefix}_API_KEY", input=create_ci_key(key, ws.id, ws.name))
+        run("gh", "variable", "set", f"{prefix}_WORKSPACE_ID", "--body", ws.id)
+    if "staging" in workspaces:
+        run("gh", "label", "create", STAGING_LABEL, "--force", "--description", "Deploy this pull request to the staging workspace")
 
 
 def push(branch: str) -> None:
@@ -208,22 +271,24 @@ def push(branch: str) -> None:
 
 
 def main() -> None:
-    """Set up a new repository, dltHub workspace and CI/CD end to end."""
+    """Set up a new repository, dltHub workspace(s) and CI/CD end to end."""
     configure_logging()
     args = parse_args()
+    environments = ["prod", "staging"] if args.staging else ["prod"]
     try:
         key = check_prerequisites()
         name, target = resolve_target(args.repo_name, Path.cwd())
-        slug, branch = create_repository(name, target, public=args.public)
+        slug, branch = create_repository(name, target, public=args.public, template_dir=args.template_dir)
         scaffold()
-        ws, org_id, ws_name = create_workspace(key, slug.split("/")[1])
-        ci_key = create_ci_key(key, ws.id, ws_name)
-        configure_github(ci_key, ws.id, org_id)
+        if args.staging:
+            add_staging_environment()
+        org_id, workspaces = create_workspaces(key, slug.split("/")[1], environments)
+        configure_github(key, org_id, workspaces)
         push(branch)
     except SetupError as e:
         log.error("setup failed: %s", e)
         sys.exit(1)
-    log.info("\nDone. Workspace '%s' (rename it in the dashboard if you like).", ws_name)
+    log.info("\nDone. Workspace(s): %s (rename them in the dashboard if you like).", ", ".join(w.name for w in workspaces.values()))
     log.info("Deploy: https://github.com/%s/actions", slug)
 
 
