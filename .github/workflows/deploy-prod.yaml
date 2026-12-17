@@ -1,0 +1,33 @@
+name: Deploy to production
+
+# Merging to `main` deploys to the production dltHub workspace. The secret and variables are
+# created by `.github/dlthub/dlthub_setup.py`.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  deploy:
+    # the template repository itself has no workspace: skip there
+    if: github.ref == 'refs/heads/main' && vars.DLTHUB_WORKSPACE_ID != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --all-groups
+      - name: Deploy to dltHub production
+        env:
+          RUNTIME__API_KEY: ${{ secrets.DLTHUB_API_KEY }}
+          RUNTIME__WORKSPACE_ID: ${{ vars.DLTHUB_WORKSPACE_ID }}
+          RUNTIME__ORGANIZATION_ID: ${{ vars.DLTHUB_ORGANIZATION_ID }}
+        run: uv run dlthub deploy --environment prod

@@ -1,0 +1,35 @@
+name: Deploy to staging
+
+# A pull request with the `staging-deploy` label deploys to the staging workspace, shared by all
+# pull requests (`dlthub deploy --environment staging`). Kept by `dlthub_setup.py --staging`.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    # fork pull requests get no secrets, so they cannot deploy
+    if: |
+      contains(github.event.pull_request.labels.*.name, 'staging-deploy')
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --all-groups
+      - name: Deploy to dltHub staging
+        env:
+          RUNTIME__API_KEY: ${{ secrets.DLTHUB_STAGING_API_KEY }}
+          RUNTIME__WORKSPACE_ID: ${{ vars.DLTHUB_STAGING_WORKSPACE_ID }}
+          RUNTIME__ORGANIZATION_ID: ${{ vars.DLTHUB_ORGANIZATION_ID }}
+        run: uv run dlthub deploy --environment staging

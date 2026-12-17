@@ -11,8 +11,11 @@ Creates a GitHub repository from the template (private by default), then sets ev
   after the directory;
 - non-empty directory: the template is copied to ./<repo-name> (asked for if not given).
 
-With --staging, a second dltHub workspace and a `staging` environment are set up, and pull requests
-carrying the `staging-deploy` label deploy to it. Without it, only merges to `main` deploy.
+With --staging, pull requests carrying the `staging-deploy` label deploy to a `staging` environment:
+- --staging / --staging shared: one extra staging workspace, shared by all pull requests;
+- --staging per-pr: a throwaway workspace per pull request, named after its number. It needs your
+  user-level key as a repository secret, because workspace keys cannot create workspaces.
+Without it, only merges to `main` deploy.
 
 Env: DLTHUB_API_KEY (required): a user-level key, belonging to a single organization.
 """
@@ -33,9 +36,16 @@ TEMPLATE = "dlt-hub/dlthub-github-minimal"
 # Setup files (script, tests, instructions) that belong to the template, not to the generated project.
 SETUP_DIR = Path(".github/dlthub")
 # dlt environment -> prefix of its GitHub secret (`<prefix>_API_KEY`) and variable (`<prefix>_WORKSPACE_ID`).
-# `.github/workflows/deploy.yaml` reads these names.
+# the staging workflow reads these names.
+# `--staging` mode -> the workflow that implements it. The template ships all of them; setup keeps
+# the one that was asked for and removes the others (and `.github/scripts` unless per-pr needs it).
+STAGING_WORKFLOWS = {
+    "shared": ".github/workflows/deploy-staging-shared.yaml",
+    "per-pr": ".github/workflows/deploy-staging-per-pr.yaml",
+}
+PER_PR_SCRIPTS = ".github/scripts"
 GITHUB_PREFIX = {"prod": "DLTHUB", "staging": "DLTHUB_STAGING"}
-# Pull requests carrying this label deploy to staging; `deploy.yaml` checks for it.
+# Pull requests carrying this label deploy to staging; the staging workflows check for it.
 STAGING_LABEL = "staging-deploy"
 STAGING_SETTINGS = """# settings of profile staging-write, they override config.toml
 
@@ -87,7 +97,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("repo_name", nargs="?", help="repository name; asked for when the directory is not empty")
     parser.add_argument("--public", action="store_true", help="create a public repository (default: private)")
     parser.add_argument("--template-dir", type=Path, help="copy the template from this local checkout instead of GitHub (to test changes)")
-    parser.add_argument("--staging", action="store_true", help="also deploy labelled pull requests to a staging workspace")
+    parser.add_argument(
+        "--staging",
+        nargs="?",
+        const="shared",
+        choices=STAGING_WORKFLOWS,
+        help="deploy labelled pull requests to staging: one shared workspace (default) or one workspace per PR",
+    )
     return parser.parse_args(argv)
 
 
@@ -162,6 +178,15 @@ def create_repository(name: str, target: Path, public: bool, template_dir: Path 
         run("git", "checkout", "--quiet", "-B", branch, f"origin/{branch}")
     log.info("Repository: %s", slug)
     return slug, branch
+
+
+def prune_template(staging: str | None, root: Path = Path(".")) -> None:
+    """Remove the workflows (and helper scripts) of the staging modes that were not asked for."""
+    unused = [wf for mode, wf in STAGING_WORKFLOWS.items() if mode != staging]
+    for path in unused:
+        (root / path).unlink(missing_ok=True)
+    if staging != "per-pr":
+        shutil.rmtree(root / PER_PR_SCRIPTS, ignore_errors=True)
 
 
 def scaffold_cmd(spec: str = "dlt[hub]") -> list[str]:
@@ -246,15 +271,22 @@ def create_ci_key(key: str, workspace_id: str, name: str) -> str:
     return resp.json()["key"]
 
 
-def configure_github(key: str, org_id: str, workspaces: dict[str, object]) -> None:
-    """Store a CI key per environment as a repository secret, and the workspace and organization ids as variables."""
+def configure_github(key: str, org_id: str, workspaces: dict[str, object], staging: str | None = None) -> None:
+    """Configure the repository for CI.
+
+    A CI key per workspace becomes a repository secret and its id a variable. `per-pr` staging
+    also stores the user-level `key`, because creating a workspace per pull request is not
+    allowed with a workspace key.
+    """
     log.info("\n==> GitHub configuration")
     run("gh", "variable", "set", "DLTHUB_ORGANIZATION_ID", "--body", org_id)
+    if staging == "per-pr":
+        run("gh", "secret", "set", "DLTHUB_USER_API_KEY", input=key)
     for env, ws in workspaces.items():
         prefix = GITHUB_PREFIX[env]
         run("gh", "secret", "set", f"{prefix}_API_KEY", input=create_ci_key(key, ws.id, ws.name))
         run("gh", "variable", "set", f"{prefix}_WORKSPACE_ID", "--body", ws.id)
-    if "staging" in workspaces:
+    if staging:
         run("gh", "label", "create", STAGING_LABEL, "--force", "--description", "Deploy this pull request to the staging workspace")
 
 
@@ -274,22 +306,25 @@ def main() -> None:
     """Set up a new repository, dltHub workspace(s) and CI/CD end to end."""
     configure_logging()
     args = parse_args()
-    environments = ["prod", "staging"] if args.staging else ["prod"]
+    environments = ["prod", "staging"] if args.staging == "shared" else ["prod"]
     try:
         key = check_prerequisites()
         name, target = resolve_target(args.repo_name, Path.cwd())
         slug, branch = create_repository(name, target, public=args.public, template_dir=args.template_dir)
+        prune_template(args.staging)
         scaffold()
         if args.staging:
             add_staging_environment()
         org_id, workspaces = create_workspaces(key, slug.split("/")[1], environments)
-        configure_github(key, org_id, workspaces)
+        configure_github(key, org_id, workspaces, args.staging)
         push(branch)
     except SetupError as e:
         log.error("setup failed: %s", e)
         sys.exit(1)
     log.info("\nDone. Workspace(s): %s (rename them in the dashboard if you like).", ", ".join(w.name for w in workspaces.values()))
     log.info("Deploy: https://github.com/%s/actions", slug)
+    if args.staging == "per-pr":
+        log.info("Keep your user-level API key: CI uses it (secret DLTHUB_USER_API_KEY) to create PR workspaces.")
 
 
 if __name__ == "__main__":

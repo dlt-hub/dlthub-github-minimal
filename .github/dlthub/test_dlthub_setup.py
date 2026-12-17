@@ -13,12 +13,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import dlthub_setup as setup_script  # pytest puts this directory on sys.path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / ".github" / "scripts"))
+import pr_workspace
 
 SPEC = os.environ.get("DLT_HUB_SPEC", "dlt[hub]")
 
@@ -75,15 +78,45 @@ def test_unique_names_keeps_pairs_together():
     assert unique("app", {"app-staging"}, ["", "-staging"]) == ["app-2", "app-2-staging"]
 
 
-def test_workflow_uses_the_names_setup_creates():
-    """`deploy.yaml` and the setup script must agree on secret and variable names."""
-    workflow = (ROOT / ".github" / "workflows" / "deploy.yaml").read_text()
-    for prefix in setup_script.GITHUB_PREFIX.values():
-        assert f"secrets.{prefix}_API_KEY" in workflow
-        assert f"vars.{prefix}_WORKSPACE_ID" in workflow
-    assert "vars.DLTHUB_ORGANIZATION_ID" in workflow
-    assert "--environment" in workflow
-    assert setup_script.STAGING_LABEL in workflow
+def _workflow(name: str) -> str:
+    return (ROOT / ".github" / "workflows" / name).read_text()
+
+
+def test_workflows_use_the_names_setup_creates():
+    """The workflows and the setup script must agree on secret and variable names."""
+    prod = _workflow("deploy-prod.yaml")
+    for name in ("secrets.DLTHUB_API_KEY", "vars.DLTHUB_WORKSPACE_ID", "vars.DLTHUB_ORGANIZATION_ID"):
+        assert name in prod
+    prefix = setup_script.GITHUB_PREFIX["staging"]
+    shared = _workflow("deploy-staging-shared.yaml")
+    assert f"secrets.{prefix}_API_KEY" in shared and f"vars.{prefix}_WORKSPACE_ID" in shared
+    per_pr = _workflow("deploy-staging-per-pr.yaml")
+    assert "secrets.DLTHUB_USER_API_KEY" in per_pr and ".github/scripts/pr_workspace.py" in per_pr
+    for workflow in (shared, per_pr):
+        assert setup_script.STAGING_LABEL in workflow
+        assert "--environment staging" in workflow
+
+
+def test_every_staging_mode_has_a_workflow():
+    for path in setup_script.STAGING_WORKFLOWS.values():
+        assert (ROOT / path).is_file(), path
+    assert (ROOT / setup_script.PER_PR_SCRIPTS / "pr_workspace.py").is_file()
+
+
+@pytest.mark.parametrize(
+    ("staging", "kept"),
+    [
+        (None, {"deploy-prod.yaml"}),
+        ("shared", {"deploy-prod.yaml", "deploy-staging-shared.yaml"}),
+        ("per-pr", {"deploy-prod.yaml", "deploy-staging-per-pr.yaml"}),
+    ],
+)
+def test_prune_template_keeps_only_the_requested_mode(tmp_path, staging, kept):
+    shutil.copytree(ROOT / ".github" / "workflows", tmp_path / ".github" / "workflows")
+    shutil.copytree(ROOT / ".github" / "scripts", tmp_path / ".github" / "scripts")
+    setup_script.prune_template(staging, tmp_path)
+    assert {p.name for p in (tmp_path / ".github" / "workflows").iterdir()} == kept
+    assert (tmp_path / ".github" / "scripts").exists() == (staging == "per-pr")
 
 
 def test_staging_environment(project):
@@ -122,3 +155,56 @@ def test_scaffold_configures_no_coding_agent(project):
     setup_script.scaffold(project, SPEC)
     for agent_path in (".agents", ".claude", ".codex", ".cursor", ".codexignore"):
         assert not (project / agent_path).exists(), agent_path
+
+
+class FakeWorkspace:
+    def __init__(self, id, name, conflict=False):
+        self.id, self.name, self.conflict, self.archived = id, name, conflict, False
+
+    def archive(self):
+        if self.conflict:
+            raise pr_workspace.dlthub_sdk.Conflict("a job run is active")
+        self.archived = True
+
+
+class FakeRuntime:
+    """Stands in for `dlthub_sdk.connect(...)`: `workspaces.list` yields live workspaces only."""
+
+    def __init__(self, *workspaces):
+        self.items = list(workspaces)
+        self.workspaces = self
+
+    def list(self, organization_id):
+        return [w for w in self.items if not w.archived]
+
+    def create(self, name, description, organization_id):
+        ws = FakeWorkspace(f"id-{len(self.items)}", name)
+        self.items.append(ws)
+        return ws
+
+
+def test_pr_workspace_is_created_once_per_pr():
+    rt = FakeRuntime(FakeWorkspace("id-a", "app-pr-1"))
+    assert pr_workspace.ensure_workspace(rt, "org", "app-pr-1").id == "id-a"  # reused on the next push
+    created = pr_workspace.ensure_workspace(rt, "org", "app-pr-2")
+    assert created.name == "app-pr-2" and len(rt.items) == 2
+    assert pr_workspace.ensure_workspace(rt, "org", "app-pr-2") is created  # concurrent PRs do not collide
+
+
+def test_pr_workspace_archive():
+    rt = FakeRuntime(FakeWorkspace("id-a", "app-pr-1"), FakeWorkspace("id-b", "app-pr-2", conflict=True))
+    assert pr_workspace.archive_workspace(rt, "org", "app-pr-1")
+    assert rt.items[0].archived
+    assert not pr_workspace.archive_workspace(rt, "org", "app-pr-1")  # already gone: not an error
+    assert not pr_workspace.archive_workspace(rt, "org", "app-pr-2")  # refused (active run): not fatal
+    assert not rt.items[1].archived
+    assert not pr_workspace.archive_workspace(rt, "org", "app-pr-9")  # never deployed
+
+
+def test_staging_flag_modes():
+    parse = setup_script.parse_args
+    assert parse([]).staging is None
+    assert parse(["--staging"]).staging == "shared"
+    assert parse(["--staging", "per-pr"]).staging == "per-pr"
+    with pytest.raises(SystemExit):
+        parse(["--staging", "bogus"])
