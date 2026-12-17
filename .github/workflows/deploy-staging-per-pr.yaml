@@ -1,0 +1,64 @@
+name: Deploy to a workspace per pull request
+
+# A pull request with the `staging-deploy` label deploys to a workspace of its own, named after the
+# PR number (`<repo>-pr-<number>`). It is created on the first push, reused by the next ones and
+# archived when the PR closes. Kept by `dlthub_setup.py --staging per-pr`.
+#
+# Creating a workspace needs a user-level key (`DLTHUB_USER_API_KEY`): workspace keys cannot do it.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WORKSPACE_NAME: ${{ github.event.repository.name }}-pr-${{ github.event.pull_request.number }}
+  DLTHUB_USER_API_KEY: ${{ secrets.DLTHUB_USER_API_KEY }}
+  DLTHUB_ORGANIZATION_ID: ${{ vars.DLTHUB_ORGANIZATION_ID }}
+
+jobs:
+  deploy:
+    # fork pull requests get no secrets, so they cannot deploy
+    if: |
+      github.event.action != 'closed'
+      && contains(github.event.pull_request.labels.*.name, 'staging-deploy')
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --all-groups
+      - name: Create the workspace of this pull request
+        id: workspace
+        run: |
+          uv run python .github/scripts/pr_workspace.py ensure \
+            --name "$WORKSPACE_NAME" --description "${{ github.event.pull_request.html_url }}"
+      - name: Deploy to the workspace
+        env:
+          RUNTIME__API_KEY: ${{ secrets.DLTHUB_USER_API_KEY }}
+          RUNTIME__WORKSPACE_ID: ${{ steps.workspace.outputs.workspace_id }}
+          RUNTIME__ORGANIZATION_ID: ${{ vars.DLTHUB_ORGANIZATION_ID }}
+        run: uv run dlthub deploy --environment staging
+
+  cleanup:
+    # archive the workspace when the pull request is merged or closed
+    if: |
+      github.event.action == 'closed'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        with:
+          enable-cache: true
+      - run: uv sync --all-groups
+      - name: Archive the workspace of this pull request
+        run: uv run python .github/scripts/pr_workspace.py archive --name "$WORKSPACE_NAME"
