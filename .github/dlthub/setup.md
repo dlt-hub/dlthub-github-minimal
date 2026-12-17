@@ -1,6 +1,6 @@
 # Setup: connect this repository to dltHub (CI/CD)
 
-Instructions for an agent (or a human). Goal: run `setup.py` once. It
+Instructions for an agent (or a human). Goal: run `.github/dlthub/dlthub_setup.py` once. It
 creates a new GitHub repository from the template, copies it locally, scaffolds the project (`uvx dlthub-init@latest`),
 creates a dltHub workspace named after the repo, creates a workspace-scoped API key for CI,
 configures GitHub, and pushes, which starts the first production deploy. Afterwards, merging to
@@ -44,7 +44,7 @@ Agents: never read, print or invent these values. `.env` is git-ignored by the s
 ## 3. Run (from the directory containing `.env`)
 
 ```bash
-uv run --env-file .env https://raw.githubusercontent.com/dlt-hub/dlthub-github-minimal/main/.github/setup.py [repo-name]    # add --public for a public repo
+uv run --env-file .env https://raw.githubusercontent.com/dlt-hub/dlthub-github-minimal/main/.github/dlthub/dlthub_setup.py [repo-name]    # add --public for a public repo
 ```
 
 Where the template is copied depends on the current directory (a lone `.env` does not count):
@@ -54,7 +54,7 @@ Where the template is copied depends on the current directory (a lone `.env` doe
 
 Setup creates the repository (private by default), then runs `uvx dlthub-init@latest`, creates the workspace (named after the repo), creates a
 workspace-scoped CI key and stores it as the `DLTHUB_API_KEY` repository secret, sets the
-`DLTHUB_WORKSPACE_ID` / `DLTHUB_ORGANIZATION_ID` variables, then commits and pushes to the
+`DLTHUB_WORKSPACE_ID` / `DLTHUB_ORGANIZATION_ID` variables, then removes the template-only `.github/dlthub/` directory (this script, its tests and these instructions), commits and pushes to the
 default branch. Success ends with `Done.`
 
 ## 4. Verify
@@ -67,6 +67,8 @@ Check that `https://github.com/<owner>/<repo>/actions` shows a green run.
 |---|---|
 | `set DLTHUB_API_KEY` | run the command from step 3 (it loads `.env`) |
 | `gh/git/uv not found` | step 1 |
+| `unrecognized arguments` / `Multiple AI coding agents detected` from `dlthub-init` | set `DLTHUB_AGENT=claude` (or `codex`, `cursor`, ...) in `.env`; if flags changed, the `Scaffold check` workflow should have flagged it |
+| `missing after scaffolding: __deployment__.py` | the template must ship `__deployment__.py` (it may be empty: that deploys the default `dashboard` app); `dlthub-init` does not generate it |
 | `gh auth status` fails | run `gh auth login` |
 | `the key belongs to N organizations` | setup supports exactly one organization: use a key from an account with a single organization |
 | `Organization region must be set` (HTTP 409) | the organization has no region yet: create a first workspace in the dashboard (pick a region), then start over |
@@ -80,4 +82,3 @@ Check that `https://github.com/<owner>/<repo>/actions` shows a green run.
 2. Revoke `github-setup-key` in the dltHub dashboard. CI does not use it.
 3. The CI key expires after 365 days: renew it then (create a workspace key in the dashboard and
    run `gh secret set DLTHUB_API_KEY`).
-4. Optionally delete `setup.md`, `.github/setup.py` from the new repository.

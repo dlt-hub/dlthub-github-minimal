@@ -8,5 +8,5 @@ Setup is driven by a coding agent.
 From an empty directory, start your agent (Claude Code, Codex, pi, etc.) and give it this prompt:
 
 ```
-Follow the setup instructions from: https://github.com/dlt-hub/dlthub-github-minimal/blob/main/setup.md
+Follow the setup instructions from: https://github.com/dlt-hub/dlthub-github-minimal/blob/main/.github/dlthub/setup.md
 ```
